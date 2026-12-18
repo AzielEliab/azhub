@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
+import secrets
+import socket
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,6 +28,7 @@ _PAGE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="azhub-ui-token" content="__AZHUB_UI_TOKEN__">
 <title>AZHub — Blank Key · Aziel Eliab</title>
 <link rel="icon" type="image/png" href="/sigil.png">
 <style>
@@ -362,7 +367,7 @@ function addReceipt(rec) {
 async function callOp(op, payload, quiet) {
   let r;
   try {
-    r = await fetch("/v1/" + op, { method: "POST", headers: {"content-type": "application/json", "user-agent": "Mozilla/5.0"}, body: JSON.stringify(payload || {}) });
+    r = await fetch("/v1/" + op, { method: "POST", headers: {"content-type": "application/json", "user-agent": "Mozilla/5.0", "x-azhub-token": uiToken()}, body: JSON.stringify(payload || {}) });
   } catch (err) {
     say("That did not reach the local app. Try again.");
     return {};
@@ -587,8 +592,13 @@ function paintMesh(j) {
     ? labels.join(" · ")
     : (live ? (live + " live") : "Names appear when the runtime sends them.");
 }
+function uiToken() {
+  const m = document.querySelector('meta[name="azhub-ui-token"]');
+  return (m && m.getAttribute("content")) || "";
+}
 async function meshJson(path, init) {
   const headers = { "user-agent": "Mozilla/5.0" };
+  if (init && init.method && init.method !== "GET") headers["x-azhub-token"] = uiToken();
   if (init && init.method && init.method !== "GET") headers["content-type"] = "application/json";
   const r = await fetch(path, Object.assign({ headers }, init || {}));
   return r.json();
@@ -628,7 +638,7 @@ function meshBoot() {
   setInterval(meshTick, 20000);
   const leave = () => {
     if (!meshNodeId) return;
-    fetch("/v1/mesh/leave", { method: "POST", headers: { "content-type": "application/json", "user-agent": "Mozilla/5.0" }, body: JSON.stringify({ node_id: meshNodeId }), keepalive: true }).catch(() => {});
+    fetch("/v1/mesh/leave", { method: "POST", headers: { "content-type": "application/json", "user-agent": "Mozilla/5.0", "x-azhub-token": uiToken() }, body: JSON.stringify({ node_id: meshNodeId }), keepalive: true }).catch(() => {});
   };
   window.addEventListener("pagehide", leave);
 }
@@ -639,11 +649,12 @@ boot();
 """
 
 
-def chrome() -> str:
+def chrome(ui_token: str = "") -> str:
     return (
         _PAGE.replace("__VERSION__", __version__)
         .replace("__PORT__", str(PORT))
         .replace("__IDENTITY__", IDENTITY)
+        .replace("__AZHUB_UI_TOKEN__", ui_token)
     )
 
 
@@ -654,7 +665,50 @@ def _wants_json(header: str | None) -> bool:
     return "application/json" in accept
 
 
+MAX_BODY_BYTES = 64 * 1024
+UI_TOKEN_HEADER = "X-AZHub-Token"
+LOOPBACK_NAMES = ("localhost",)
+
+
+def is_loopback_host(host: str | None) -> bool:
+    """True only for literal loopback bind hosts (127.0.0.0/8, ::1, localhost)."""
+    if not host:
+        return False
+    h = str(host).strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if h in LOOPBACK_NAMES:
+        return True
+    try:
+        return ipaddress.ip_address(h.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _split_host_header(value: str) -> tuple[str, str | None]:
+    value = value.strip()
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return value, None
+        host = value[1:end]
+        rest = value[end + 1 :]
+        return host, (rest[1:] if rest.startswith(":") else None)
+    if value.count(":") == 1:
+        host, _, port = value.partition(":")
+        return host, port
+    return value, None
+
+
 def serve(host: str = "127.0.0.1", port: int = PORT) -> int:
+    if not is_loopback_host(host):
+        print(f"Refusing to bind AZHub local UI to non-loopback host {host!r}. Use 127.0.0.1, localhost, or ::1.", file=sys.stderr)
+        return 2
+    ui_token = secrets.token_urlsafe(32)
+    class _LoopbackServer(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        daemon_threads = True
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: object) -> None:
             return
@@ -663,7 +717,8 @@ def serve(host: str = "127.0.0.1", port: int = PORT) -> int:
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "private, no-store")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(body)
 
@@ -671,19 +726,78 @@ def serve(host: str = "127.0.0.1", port: int = PORT) -> int:
             self._send(status, json.dumps(obj, indent=2).encode("utf-8"), "application/json; charset=utf-8")
 
         def do_OPTIONS(self) -> None:  # noqa: N802
-            self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, User-Agent, Authorization")
-            self.end_headers()
+            # No cross-origin sharing: the local UI is same-origin only.
+            self._json({"error": "method not allowed"}, 405)
+
+        def _bound_port(self) -> int:
+            return int(self.server.server_address[1])
+
+        def _host_ok(self) -> bool:
+            raw = self.headers.get("Host")
+            if not raw:
+                return False
+            name, hport = _split_host_header(raw)
+            if not is_loopback_host(name):
+                return False
+            if hport is not None and hport != str(self._bound_port()):
+                return False
+            return True
+
+        def _origin_ok(self) -> bool:
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return True
+            try:
+                parsed = urlparse(origin.strip())
+            except ValueError:
+                return False
+            if parsed.scheme != "http" or not parsed.hostname or not is_loopback_host(parsed.hostname):
+                return False
+            oport = parsed.port if parsed.port is not None else 80
+            if oport != self._bound_port():
+                return False
+            origin_host = parsed.hostname.lower()
+            host_name, _ = _split_host_header(self.headers.get("Host") or "")
+            host_name = host_name.lower().strip("[]")
+            if origin_host == host_name:
+                return True
+            # localhost and 127.0.0.1 / ::1 are both loopback names for this server.
+            return is_loopback_host(host_name) and is_loopback_host(origin_host)
+
+        def _token_ok(self) -> bool:
+            got = self.headers.get(UI_TOKEN_HEADER) or ""
+            return hmac.compare_digest(got.encode("utf-8"), ui_token.encode("utf-8"))
+
+        def _read_body(self) -> bytes | None:
+            """Return body bytes, or None after sending an error response."""
+            if self.headers.get("Transfer-Encoding"):
+                self._json({"error": "unsupported transfer encoding"}, 400)
+                return None
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                self._json({"error": "Content-Length required"}, 411)
+                return None
+            raw_len = raw_len.strip()
+            if not raw_len.isdigit():
+                self._json({"error": "invalid Content-Length"}, 400)
+                return None
+            n = int(raw_len)
+            if n > MAX_BODY_BYTES:
+                self.close_connection = True
+                self._json({"error": "request body too large", "limit": MAX_BODY_BYTES}, 413)
+                return None
+            return self.rfile.read(n) if n else b""
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._host_ok():
+                self._json({"error": "forbidden host"}, 403)
+                return
             path = urlparse(self.path).path
             if path in ("/", "/index.html"):
                 if _wants_json(self.headers.get("Accept")):
                     self._json(ENGINE.blank_key_status({}))
                     return
-                self._send(200, chrome().encode("utf-8"), "text/html; charset=utf-8")
+                self._send(200, chrome(ui_token).encode("utf-8"), "text/html; charset=utf-8")
                 return
             if path == "/sigil.png":
                 if _SIGIL_FILE.is_file():
@@ -704,14 +818,24 @@ def serve(host: str = "127.0.0.1", port: int = PORT) -> int:
             self._json({"error": "not found", "path": path}, 404)
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._host_ok() or not self._origin_ok():
+                self.close_connection = True
+                self._json({"error": "forbidden origin"}, 403)
+                return
+            if not self._token_ok():
+                self.close_connection = True
+                self._json({"error": "missing or invalid UI token"}, 403)
+                return
+            raw = self._read_body()
+            if raw is None:
+                return
             path = urlparse(self.path).path
             hit = classify_v1_path(path)
             if hit["kind"] == "door":
-                self._proxy(path)
+                self._proxy(path, raw)
                 return
             if hit["kind"] == "local":
-                n = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(n) if n else b"{}"
+                raw = raw or b"{}"
                 try:
                     payload = json.loads(raw.decode("utf-8") or "{}")
                 except json.JSONDecodeError:
@@ -724,13 +848,12 @@ def serve(host: str = "127.0.0.1", port: int = PORT) -> int:
                 return
             self._json({"error": "not found", "path": path}, 404)
 
-        def _proxy(self, path: str) -> None:
+        def _proxy(self, path: str, body: bytes | None = None) -> None:
             dest = door_target_url(path)
             if not dest:
                 self._json({"error": "not a door path"}, 404)
                 return
-            n = int(self.headers.get("Content-Length") or 0)
-            data = self.rfile.read(n) if n and self.command != "GET" else None
+            data = body if body and self.command != "GET" else None
             req = Request(dest, data=data, method=self.command)
             req.add_header("User-Agent", self.headers.get("User-Agent") or "Mozilla/5.0")
             if self.headers.get("Content-Type"):
@@ -745,7 +868,7 @@ def serve(host: str = "127.0.0.1", port: int = PORT) -> int:
                 self._json({"ok": False, "error": "fraggate_proxy_failed", "detail": str(exc)[:240]}, 502)
 
     try:
-        httpd = ThreadingHTTPServer((host, port), Handler)
+        httpd = _LoopbackServer((host, port), Handler)
     except OSError:
         print(f"{host}:{port} is already in use.", file=sys.stderr)
         print(f"If AZHub is already open, use http://{host}:{port}/", file=sys.stderr)
