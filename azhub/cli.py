@@ -221,7 +221,13 @@ def _build() -> Parser:
 
     sub.add_parser("version", parents=[common], help="Show the version")
     sub.add_parser("doctor", parents=[common], help="Check the local Blank Key")
-    sub.add_parser("ui", parents=[common], help=f"Open the local app at {UI_URL}")
+    ui = sub.add_parser("ui", parents=[common], help=f"Open the local app at {UI_URL}")
+    ui.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"Loopback port (default {PORT}; if busy and --port is not given, the next free port is used)",
+    )
     sub.add_parser("health", parents=[common], help="Health record")
     sub.add_parser("ops", parents=[common], help="Operation names")
     sub.add_parser("skill", parents=[common], help="Agent skill text")
@@ -290,9 +296,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "doctor":
         return doctor(as_json=bool(args.json))
     if args.cmd == "ui":
-        from .ui import serve
+        from .ui import cli_port_choice, serve
 
-        return serve()
+        try:
+            port, fallback = cli_port_choice(getattr(args, "port", None), PORT, argv=argv, env_names=("AZHUB_PORT",))
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if not 0 <= port <= 65535:
+            print(f"Port must be an integer from 0 to 65535 (got {port}).", file=sys.stderr)
+            return 2
+        return serve(port=port, fallback=fallback)
 
     eng = _engine(args)
     if args.cmd == "ops":
